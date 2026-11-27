@@ -1064,7 +1064,13 @@ __device__ inline GEPA_GEMV_ATTR void flint_q4_gemv_op(const uint8_t* __restrict
         }
         // partial trailing quad (n % 4 != 0): unstaged, one row at a time, blocks in order (as before)
         for (; first < n; first += step) {
-#if GEPA_SHRINK
+#if GEPA_SHRINK && 0
+// rec-0v1 PIN (coordinator ruling 2026-11-27, hill-climb charter tolerance-gated acceptance):
+// the out-of-line partial-trailing-quad tail here pushed SHRINK=1 codegen to VGPR-max 256
+// (layout-luck-dependent spill-pressure race, nondeterministic md5s); the inline tail below with
+// block-unroll 4 is the pinned c1 midpoint: VGPR 248/scratch 6, det 5/5 bba950cd06bd, rec-pp2
+// fp32kv 1.25e-6 vs 1e-4, cap-clean 0.198 s, -0.3% vs old SHRINK=1, +2.3% ctx8192 vs SHRINK=0.
+// Do not re-enable without a fresh det x5 + ABBA gate.
 #if GEPA_FENCE_TAIL
             gepa_vmem_fence();
 #endif
@@ -1072,10 +1078,18 @@ __device__ inline GEPA_GEMV_ATTR void flint_q4_gemv_op(const uint8_t* __restrict
                                                   GEPA_ACC_ARG);
             continue;
 #endif
+#if GEPA_SHRINK
+            #pragma unroll 4
+#else
             #pragma unroll 1
+#endif
             for (int row = first; row < first + 4 && row < n; ++row) {
                 float acc = 0.0f;
+#if GEPA_SHRINK
+                #pragma unroll 4
+#else
                 #pragma unroll 1
+#endif
                 for (int block = 0; block < K; block += 512) {
                     int scalar = block + lane * 16;
                     float v[16];
