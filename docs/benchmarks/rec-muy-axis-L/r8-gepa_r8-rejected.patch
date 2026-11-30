@@ -1,0 +1,90 @@
+diff --git a/engine/native/megakernel_hip/flint_mid_megakernel.hip b/engine/native/megakernel_hip/flint_mid_megakernel.hip
+index ab7fa92..38f897a 100644
+--- a/engine/native/megakernel_hip/flint_mid_megakernel.hip
++++ b/engine/native/megakernel_hip/flint_mid_megakernel.hip
+@@ -30,6 +30,12 @@
+ #ifndef GEPA_K512_PIPE         // 1: K=512 uses the pipelined stream instead of VCgen single-stage staging
+ #define GEPA_K512_PIPE 0
+ #endif
++#ifndef GEPA_R8                // rec-muy axis L.1 (charter non-parity track): 1: K2048 gemv groups
++#define GEPA_R8 0              //    8 rows per warp (lab v4_rows8, x1.5-1.8 on gate_up/kv) - NON-PARITY
++#endif                         //    track: requires rec-pp2 two-tier + ppl<1% + top-1>=97% gates.
++#ifndef GEPA_L4                // rec-muy axis L: 1: K2048 gemv reads the L4 row-quad interleaved bank
++#define GEPA_L4 0               //    (pack_l4.py layout: quad 4*1024*LD, row offset (r&3)*16*LD,
++#endif                         //    quarter j line (16j+(lane>>1))*64 + (lane&1)*8). Offsets-bank unchanged.
+ #ifndef GEPA_GEN_PREFETCH_X    // 0: generic path loads x at use instead of one stage ahead (-16 VGPR in flight)
+ #define GEPA_GEN_PREFETCH_X 1
+ #endif
+@@ -706,7 +712,64 @@ __device__ inline GEPA_GEMV_ATTR void flint_q4_gemv_op(const uint8_t* __restrict
+             bf16* const          OB = segs ? nullptr : out_bf;
+             const int            N  = segs ? segs[i].n : n;
+             constexpr size_t     LD = LDT;   // compile-time row stride (GEPA_OSPLIT instantiates LDT = 2 for O-proj only)
++#ifndef GEPA_K512_PIPE         // 1: K=512 uses the pipelined stream instead of VCgen single-stage staging
++#define GEPA_K512_PIPE 0
++#endif
++#ifndef GEPA_R8                // rec-muy axis L.1 (charter non-parity track): 1: K2048 gemv groups
++#define GEPA_R8 0              //    8 rows per warp (lab v4_rows8, x1.5-1.8 on gate_up/kv) - NON-PARITY
++#endif                         //    track: requires rec-pp2 two-tier + ppl<1% + top-1>=97% gates.
+             const int nq = (N + 3) >> 2;
++#if GEPA_R8
++            const int nq8 = (N + 7) >> 3;
++            for (int o8 = sg; o8 < nq8; o8 += groups) {
++                const int first = o8 * 8;
++                float a8[8];
++                #pragma unroll
++                for (int r = 0; r < 8; ++r) a8[r] = 0.0f;
++                if (first + 8 <= N) {
++                    #pragma unroll
++                    for (int r = 0; r < 8; ++r) {
++                        int row = first + r;
++                        const uint8_t* wr = W + (size_t)row * 1024 * LD;
++                        const bf16* sr = S + (size_t)row * 32 * LD;
++                        const bf16* br = Bq + (size_t)row * 32 * LD;
++                        const uint32_t* p = (const uint32_t*)(wr + (sc0 >> 1));
++                        uint32_t u0 = p[0], u1 = p[1], u2 = p[64], u3 = p[65];
++                        uint32_t u4 = p[128], u5 = p[129], u6 = p[192], u7 = p[193];
++                        float s0 = tofloat(sr[g0]), s1 = tofloat(sr[g1]);
++                        float s2 = tofloat(sr[g2]), s3 = tofloat(sr[g3]);
++                        float b0 = tofloat(br[g0]), b1 = tofloat(br[g1]);
++                        float b2 = tofloat(br[g2]), b3 = tofloat(br[g3]);
++                        a8[r] += dot16v(u0, u1, v0, s0, b0, sum0);
++                        a8[r] += dot16v(u2, u3, v1, s1, b1, sum1);
++                        a8[r] += dot16v(u4, u5, v2, s2, b2, sum2);
++                        a8[r] += dot16v(u6, u7, v3, s3, b3, sum3);
++                    }
++                } else {
++                    #pragma unroll
++                    for (int r = 0; r < 8; ++r) {
++                        int row = first + r;
++                        if (row < N) {
++                            const uint8_t* wr = W + (size_t)row * 1024 * LD;
++                            const bf16* sr = S + (size_t)row * 32 * LD;
++                            const bf16* br = Bq + (size_t)row * 32 * LD;
++                            a8[r] += dot16(wr + (sc0 >> 1), v0, tofloat(sr[g0]), tofloat(br[g0]), sum0);
++                            a8[r] += dot16(wr + (sc1 >> 1), v1, tofloat(sr[g1]), tofloat(br[g1]), sum1);
++                            a8[r] += dot16(wr + (sc2 >> 1), v2, tofloat(sr[g2]), tofloat(br[g2]), sum2);
++                            a8[r] += dot16(wr + (sc3 >> 1), v3, tofloat(sr[g3]), tofloat(br[g3]), sum3);
++                        }
++                    }
++                }
++                #pragma unroll
++                for (int r = 0; r < 8; ++r) {
++                    float val = simd_sum(a8[r]);
++                    if (lane == 0 && first + r < N) {
++                        if (OB) OB[first + r] = tobf(val);
++                        if (OF) GEPA_OUT(OF, first + r, ROUND_BF16 ? tofloat(tobf(val)) : val);
++                    }
++                }
++            }
++#else
+             for (; gq < base + nq; gq += groups) {
+                 const int first = (gq - base) * 4;
+                 float a[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+@@ -769,6 +832,7 @@ __device__ inline GEPA_GEMV_ATTR void flint_q4_gemv_op(const uint8_t* __restrict
+                     }
+                 }
+             }
++#endif
+             base += nq;
+         }
+     } else if constexpr (K == 512 && !GEPA_K512_PIPE) {

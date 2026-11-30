@@ -30,6 +30,14 @@
 #ifndef GEPA_K512_PIPE         // 1: K=512 uses the pipelined stream instead of VCgen single-stage staging
 #define GEPA_K512_PIPE 0
 #endif
+#ifndef GEPA_L4                // rec-muy L4.2: 1: K2048 gemv (LDT==1 instantiations ONLY) reads the L4
+#define GEPA_L4 0              //    row-quad interleaved bank (pack_l4.py; o_proj LDT=2 pair stays row-major
+#endif                         //    even under this flag). Default-off; flag-off codegen identical.
+#if GEPA_L4
+#define L4GO (LDT == 1)
+#else
+#define L4GO 0
+#endif
 #ifndef GEPA_GEN_PREFETCH_X    // 0: generic path loads x at use instead of one stage ahead (-16 VGPR in flight)
 #define GEPA_GEN_PREFETCH_X 1
 #endif
@@ -752,6 +760,20 @@ __device__ inline GEPA_GEMV_ATTR void flint_q4_gemv_op(const uint8_t* __restrict
                                           fmaf(tofloat(br[g64s[sl]]) * savj, sumj, a8));
                             }
                             a[r] += a8;
+                        } else if constexpr (L4GO) {
+                            /* L4.2: quad-interleaved weights, LDT==1 instantiations only (the
+                               o_proj pair compiles the row-major path via L4GO=0 at LDT==2). */
+                            const int rr16 = (row & 3) * 16 * LD;
+                            const int lq64 = (lane >> 1) * 64 + (lane & 1) * 8;
+                            const uint8_t* wq = W + (size_t)(row >> 2) * 4096 * LD;
+                            const uint32_t* p0 = (const uint32_t*)(wq + rr16 + lq64);
+                            const uint32_t* p1 = (const uint32_t*)(wq + rr16 + 1024 * LD + lq64);
+                            const uint32_t* p2 = (const uint32_t*)(wq + rr16 + 2048 * LD + lq64);
+                            const uint32_t* p3 = (const uint32_t*)(wq + rr16 + 3072 * LD + lq64);
+                            a[r] += dot16v(p0[0], p0[1], v0, tofloat(sr[g0]), tofloat(br[g0]), sum0);
+                            a[r] += dot16v(p1[0], p1[1], v1, tofloat(sr[g1]), tofloat(br[g1]), sum1);
+                            a[r] += dot16v(p2[0], p2[1], v2, tofloat(sr[g2]), tofloat(br[g2]), sum2);
+                            a[r] += dot16v(p3[0], p3[1], v3, tofloat(sr[g3]), tofloat(br[g3]), sum3);
                         } else {
                             a[r] += dot16(wr + (sc0 >> 1), v0, tofloat(sr[g0]), tofloat(br[g0]), sum0);
                             a[r] += dot16(wr + (sc1 >> 1), v1, tofloat(sr[g1]), tofloat(br[g1]), sum1);
