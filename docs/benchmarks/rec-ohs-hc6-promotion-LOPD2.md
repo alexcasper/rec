@@ -42,6 +42,10 @@ ppl_rel <1% + depth8192 kernel-vs-incumbent differential (zero required for pari
 
 ## Follow-ups
 
-- Confirmation ABBA (LOPD2 vs fresh w8f ref) staged behind the gga bs_gate battery (watcher pid on
-  dusk); relative rows from hc4's clean solo window remain the promotion basis.
+- **Confirmation leg LANDED (12-03 07:11Z, hc6-conf-20261203T065121Z, all cotenants down, quiet GPU):**
+  LOPD2 short **189.01** vs w8f 187.96 (**+0.56%**), ctx8192 **33.19** vs 31.53 (**+5.26%**), 12/12 stable
+  pairs both builds, max launch 0.1973 s. Second independent clean-solo both-tier win, stronger on ctx
+  than the hc4 basis — promotion CONFIRMED. New run-of-record baseline for future iterations:
+  **LOPD2 190.88/33.19-band short/ctx8192** (hc4 190.88/31.64 + hc6-conf 189.01/33.19; ctx tier shows
+  window variance, both windows both-tier wins).
 - hc4 ledger line for LOPD2/LOPD2S is superseded by this promotion record (hc6).
