@@ -1,0 +1,132 @@
+--- /tmp/fmm_origin.hip	2026-12-06 16:47:29.605494445 +0000
++++ /tmp/fmm_g64.hip	2026-12-06 16:49:14.879718941 +0000
+@@ -266,6 +266,24 @@
+     return v;
+ }
+ 
++// rec-7wr int8 tier (g64): reduce over one aligned 16-lane half (offsets 8..1 stay
++// within lanes 0-15 / 16-31), giving each g64 half of the 128-elem row its own absmax.
++__device__ inline float simd_max_h16(float v) {
++    #pragma unroll
++    for (int off = 8; off >= 1; off >>= 1)
++        v = fmaxf(v, __shfl_xor_sync(0xffffffffffffffffull, v, off));
++    return v;
++}
++
++// rec-7wr int8 tier (g64): sum over one aligned 16-lane half (xor 8..1). Every lane
++// gets its own half's total - lanes 0-15 hold the g0-half sum, 16-31 the g1-half sum.
++__device__ inline float simd_sum_h16(float v) {
++    #pragma unroll
++    for (int off = 8; off >= 1; off >>= 1)
++        v += __shfl_xor_sync(0xffffffffffffffffull, v, off);
++    return v;
++}
++
+ // Device-wide spin barrier across `workers` resident workgroups (MSL sync_all).
+ __device__ inline bool sync_all(uint32_t* control, int tid, uint32_t& phase,
+                                 uint32_t* ready, int workers) {
+@@ -1485,7 +1503,7 @@
+             KVT* l_kv    = is_sliding
+                 ? (kv_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN * MID_HDIM)
+                 : (kv_full    + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap * MID_HDIM);
+-            float* l_sc = nullptr;                   // int8 KV: row scales [2][NKV][l_cap], row r = kv * NKV + h
++            float* l_sc = nullptr;                   // rec-7wr int8 tier (g64): 2 scales per row-slot [2][NKV][l_cap][2], row r = kv * NKV + h, group g = lane*LD >= 64
+             if constexpr (KV8)
+                 l_sc = is_sliding ? kv8s_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN
+                                   : kv8s_full + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap;
+@@ -1496,12 +1514,12 @@
+                     float x[4], m = 0.0f;
+                     #pragma unroll
+                     for (int j = 0; j < 4; ++j) { x[j] = src[j]; m = fmaxf(m, fabsf(x[j])); }
+-                    m = simd_max(m);
++                    m = simd_max_h16(m);                     // rec-7wr int8 tier (g64): absmax over this lane's g64 half
+                     const float sc = fmaxf(m, 1e-30f) / 127.0f;
+                     KVT* dst = l_kv + ((size_t)r * l_cap + slot) * MID_HDIM + lane * 4;
+                     #pragma unroll
+                     for (int j = 0; j < 4; ++j) dst[j] = (KVT)fminf(fmaxf(rintf(x[j] / sc), -127.0f), 127.0f);
+-                    if (lane == 0) l_sc[(size_t)r * l_cap + slot] = sc;
++                    if ((lane & 15) == 0) l_sc[((size_t)r * l_cap + slot) * 2 + (lane >> 4)] = sc;
+                 }
+             } else
+             for (int i = gtid; i < MID_KVDIM; i += gthreads) {
+@@ -1825,8 +1843,8 @@
+                                 vf[j] = kv_load<KVT, PURE_FP32>(vc[s0 * MID_HDIM + sl * LD + j]);
+                             }
+                             if constexpr (KV8) {                    // rec-ywy v1.1: scales fold into partial/weights below
+-                                ks8 = l_sc[(size_t)kvh * l_cap + s0];
+-                                vs8 = l_sc[(size_t)(MID_NKV + kvh) * l_cap + s0];
++                                ks8 = l_sc[((size_t)kvh * l_cap + s0) * 2 + (lane * LD >= 64)];
++                                vs8 = l_sc[((size_t)(MID_NKV + kvh) * l_cap + s0) * 2 + (lane * LD >= 64)];
+                             }
+                         }
+ #endif
+@@ -1924,11 +1942,17 @@
+                         float partial = 0.0f;
+                         #pragma unroll
+                         for (int j = 0; j < 4; ++j) partial += qreg[j] * kv_load<KVT, PURE_FP32>(kt[j]);
+-                        float score = simd_sum(partial);
+-                        float vs = 1.0f;
+-                        if constexpr (KV8) {
+-                            score *= l_sc[(size_t)kvh * l_cap + t_slot];
+-                            vs = l_sc[(size_t)(MID_NKV + kvh) * l_cap + t_slot];
++                        float score;
++                        float vs;
++                        if constexpr (KV8) {                    // rec-7wr int8 tier (g64): per-half K scales, per-lane V scale
++                            const float s0 = l_sc[((size_t)kvh * l_cap + t_slot) * 2];
++                            const float s1 = l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1];
++                            const float h0 = simd_sum_h16(partial);
++                            score = s0 * h0 + s1 * (simd_sum(partial) - h0);
++                            vs = l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + (lane * 4 >= 64)];
++                        } else {
++                            score = simd_sum(partial);
++                            vs = 1.0f;
+                         }
+                         if (score > hi) {                       // same online update as the 1-warp path, no sink
+                             float f = expf(hi - score);         // hi = -inf -> 0
+@@ -2003,6 +2027,7 @@
+ #endif
+                 float hi = tofloat(sinks[h]);
+                 float z = 1.0f;
++                float partial = 0.0f;                           // rec-7wr int8 tier (g64): hoisted for the per-half K fold
+                 for (int t = t_start; t <= pos; ++t) {
+                     size_t t_slot = is_sliding ? (size_t)(t % MID_WIN) : (size_t)t;
+                     const KVT* kt = kc + t_slot * MID_HDIM + lane * 4;
+@@ -2018,7 +2043,7 @@
+                                                                       __builtin_bit_cast(gepa_bf16x2, kp[j]), partial, false);
+                         score = simd_sum(partial) * MID_ATTN_SCALE;
+                     } else {
+-                        float partial = 0.0f;
++                        partial = 0.0f;
+                         #pragma unroll
+                         for (int j = 0; j < 4; ++j) partial += qreg[j] * kv_load<KVT, PURE_FP32>(kt[j]);
+                         score = simd_sum(partial);
+@@ -2029,10 +2054,16 @@
+                     for (int j = 0; j < 4; ++j) partial += qreg[j] * kv_load<KVT, PURE_FP32>(kt[j]);
+                     float score = simd_sum(partial);
+ #endif
+-                    float add_vs = 1.0f;
+-                    if constexpr (KV8) {
+-                        score *= l_sc[(size_t)kvh * l_cap + t_slot];
+-                        add_vs = l_sc[(size_t)(MID_NKV + kvh) * l_cap + t_slot];
++                    float add_vs;
++                    if constexpr (KV8) {                        // rec-7wr int8 tier (g64): per-half K scales, per-lane V scale
++                        static_assert(!GEPA_ATTN_DOT2_SHORT, "g64 int8 KV requires the scalar K-dot path (DOT2 is bf16-only)");
++                        const float s0 = l_sc[((size_t)kvh * l_cap + t_slot) * 2];
++                        const float s1 = l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1];
++                        const float h0 = simd_sum_h16(partial);
++                        score = s0 * h0 + s1 * (simd_sum(partial) - h0);
++                        add_vs = l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + (lane * 4 >= 64)];
++                    } else {
++                        add_vs = 1.0f;
+                     }
+                     float next = fmaxf(hi, score);
+                     float low = expf(-fabsf(score - hi));
+@@ -2872,7 +2903,7 @@
+         if (!s->d_kv_full_i8) {
+             const size_t kvs = (size_t)MID_N_SLIDING * 2 * MID_NKV * MID_WIN, kvf = (size_t)MID_N_FULL * 2 * MID_NKV * (size_t)s->max_total;
+             if (hipMalloc(&s->d_kv_sliding_i8, kvs * MID_HDIM) != hipSuccess || hipMalloc(&s->d_kv_full_i8, kvf * MID_HDIM) != hipSuccess ||
+-                hipMalloc(&s->d_kv8s_sliding, kvs * sizeof(float)) != hipSuccess || hipMalloc(&s->d_kv8s_full, kvf * sizeof(float)) != hipSuccess) {
++                hipMalloc(&s->d_kv8s_sliding, kvs * 2 * sizeof(float)) != hipSuccess || hipMalloc(&s->d_kv8s_full, kvf * 2 * sizeof(float)) != hipSuccess) {  // rec-7wr int8 tier (g64): 2 scales per row-slot
+                 fprintf(stderr, "flint_mid error: int8 KV allocation FAILED\n");
+                 return -8;
+             }

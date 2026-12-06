@@ -1,0 +1,29 @@
+{
+ "evalset_sha256": "1b06d9280fe6e1e9d56565b94117d2a329590c49e37d863d5577ba0ceec92893",
+ "ckpt": "/home/dawn/rec-data/flint-int4",
+ "torch": {
+  "int8_vs_fp32": {
+   "ppl_rel": 0.006296375173933111,
+   "top1_agree": 0.9770942408376964
+  }
+ },
+ "kernel": {
+  "i8full_ppl": {
+   "fp32kv_vs_torch_fp32": {
+    "max_abs_dlogp": 0.0001743619895462345,
+    "ppl_rel": 1.19698026157522e-07,
+    "top1_agree": 1.0
+   },
+   "int8kv_vs_torch_int8": {
+    "max_abs_dlogp": 2.465665966412583,
+    "ppl_rel": 0.0014550686764909226,
+    "top1_agree": 0.987565445026178
+   },
+   "gate_int8kv_vs_fp32_ref": {
+    "ppl_rel": 0.007760605508714935,
+    "top1_agree": 0.9757853403141361
+   },
+   "gate_pass": true
+  }
+ }
+}
