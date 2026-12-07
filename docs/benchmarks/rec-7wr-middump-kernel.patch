@@ -1,0 +1,35 @@
+--- flint_mid_megakernel.hip	2026-12-07 08:48:13.430703520 +0000
++++ flint_mid_middump.hip	2026-12-07 09:34:52.581443022 +0000
+@@ -1364,7 +1364,10 @@
+ 
+ constexpr int MID_DUMP_Q = 0, MID_DUMP_ATTN = MID_QDIM, MID_DUMP_XA = 2 * MID_QDIM, MID_DUMP_SC = 2 * MID_QDIM + MID_HID,
+               MID_DUMP_XM = 2 * MID_QDIM + MID_HID + MID_WS_SCORES, MID_DUMP_O = 2 * MID_QDIM + 2 * MID_HID + MID_WS_SCORES,
+-              MID_DUMP_STRIDE = 2 * MID_QDIM + 3 * MID_HID + MID_WS_SCORES;
++              MID_DUMP_K8 = 2 * MID_QDIM + 3 * MID_HID + MID_WS_SCORES,             // rec-7wr: fp32 K source (pre-quant), current slot
++              MID_DUMP_V8 = MID_DUMP_K8 + MID_KVDIM,                                // rec-7wr: fp32 V source (pre-quant), current slot
++              MID_DUMP_KSC = MID_DUMP_V8 + MID_KVDIM,                               // rec-7wr: g64 scales written this slot [2*NKV][2]
++              MID_DUMP_STRIDE = MID_DUMP_KSC + 2 * MID_NKV;
+ __device__ float* g_mid_dump = nullptr;
+ __device__ int g_mid_dump_steps = 0;
+ #if GEPA_DUMP
+@@ -1535,6 +1538,20 @@
+                 reinterpret_cast<uint32_t*>(ws_f_logits + MID_VOCAB - 64)[lane] = 0u;
+ #endif
+             SYNC_ALL();
++#if GEPA_DUMP
++            // rec-7wr: g64 diagnosis - fp32 K/V sources + the exact scales written this slot, all AFTER the barrier
++            // so every warp's scale write is visible. Read-only w.r.t. the compute path.
++            MID_DUMP(MID_DUMP_K8, ws_k, MID_KVDIM);
++            MID_DUMP(MID_DUMP_V8, ws_v, MID_KVDIM);
++            if (group == 0 && g_mid_dump != nullptr && lp < g_mid_dump_steps) {
++                float* d_sc = g_mid_dump + ((size_t)lp * MID_NL + layer) * MID_DUMP_STRIDE + MID_DUMP_KSC;
++                if constexpr (KV8)
++                    for (int r = tid; r < 2 * MID_NKV; r += blockDim.x) {
++                        d_sc[2 * r]     = l_sc[((size_t)r * l_cap + slot) * 2];
++                        d_sc[2 * r + 1] = l_sc[((size_t)r * l_cap + slot) * 2 + 1];
++                    }
++            }
++#endif
+ 
+             // ---- 6. Attention with Sinks (32 warps across workgroups, 1 q-head per warp) ----
+             int t_start = is_sliding ? ((pos - (MID_WIN - 1) > 0) ? (pos - (MID_WIN - 1)) : 0) : 0;
