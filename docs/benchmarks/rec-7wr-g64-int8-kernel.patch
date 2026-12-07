@@ -1,5 +1,5 @@
 --- /tmp/fmm_origin.hip	2026-12-06 16:47:29.605494445 +0000
-+++ /tmp/fmm_g64.hip	2026-12-06 16:49:14.879718941 +0000
++++ /tmp/fmm_g64.hip	2026-12-07 10:31:39.667193568 +0000
 @@ -266,6 +266,24 @@
      return v;
  }
@@ -25,15 +25,20 @@
  // Device-wide spin barrier across `workers` resident workgroups (MSL sync_all).
  __device__ inline bool sync_all(uint32_t* control, int tid, uint32_t& phase,
                                  uint32_t* ready, int workers) {
-@@ -1485,7 +1503,7 @@
+@@ -1485,10 +1503,10 @@
              KVT* l_kv    = is_sliding
                  ? (kv_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN * MID_HDIM)
                  : (kv_full    + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap * MID_HDIM);
 -            float* l_sc = nullptr;                   // int8 KV: row scales [2][NKV][l_cap], row r = kv * NKV + h
 +            float* l_sc = nullptr;                   // rec-7wr int8 tier (g64): 2 scales per row-slot [2][NKV][l_cap][2], row r = kv * NKV + h, group g = lane*LD >= 64
              if constexpr (KV8)
-                 l_sc = is_sliding ? kv8s_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN
-                                   : kv8s_full + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap;
+-                l_sc = is_sliding ? kv8s_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN
+-                                  : kv8s_full + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap;
++                l_sc = is_sliding ? kv8s_sliding + (size_t)l_idx * 2 * MID_NKV * MID_WIN * 2   // rec-7wr g64: 2 scales/row-slot, layer stride doubles too
++                                  : kv8s_full + (size_t)l_idx * 2 * MID_NKV * (size_t)full_cap * 2;
+ 
+             if constexpr (KV8) {                     // one warp per K or V row: absmax -> scale, RNE quantize
+                 for (int r = sg; r < 2 * MID_NKV; r += groups) {
 @@ -1496,12 +1514,12 @@
                      float x[4], m = 0.0f;
                      #pragma unroll
@@ -71,27 +76,28 @@
 -                            vs = l_sc[(size_t)(MID_NKV + kvh) * l_cap + t_slot];
 +                        float score;
 +                        float vs;
-+                        if constexpr (KV8) {                    // rec-7wr int8 tier (g64): per-half K scales, per-lane V scale
-+                            const float s0 = l_sc[((size_t)kvh * l_cap + t_slot) * 2];
-+                            const float s1 = l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1];
-+                            const float h0 = simd_sum_h16(partial);
-+                            score = s0 * h0 + s1 * (simd_sum(partial) - h0);
-+                            vs = l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + (lane * 4 >= 64)];
++                        if constexpr (KV8) {                    // rec-7wr g64 (CHUNKED SITE): per-half K scale folded PER-LANE BEFORE the cross-lane reduction -
++                            partial *= (lane * 4 >= 64) ? l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1]       // (post-reduction folds leave score non-uniform across lanes and corrupt the online softmax)
++                                                        : l_sc[((size_t)kvh * l_cap + t_slot) * 2];
++                            score = simd_sum(partial);
++                            vs = (lane * 4 >= 64) ? l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + 1]
++                                                  : l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2];
 +                        } else {
 +                            score = simd_sum(partial);
 +                            vs = 1.0f;
                          }
                          if (score > hi) {                       // same online update as the 1-warp path, no sink
                              float f = expf(hi - score);         // hi = -inf -> 0
-@@ -2003,6 +2027,7 @@
+@@ -2003,6 +2027,8 @@
  #endif
                  float hi = tofloat(sinks[h]);
                  float z = 1.0f;
 +                float partial = 0.0f;                           // rec-7wr int8 tier (g64): hoisted for the per-half K fold
++                float score;                                    // rec-7wr g64: assigned in both knob branches, read by the KV8 fold
                  for (int t = t_start; t <= pos; ++t) {
                      size_t t_slot = is_sliding ? (size_t)(t % MID_WIN) : (size_t)t;
                      const KVT* kt = kc + t_slot * MID_HDIM + lane * 4;
-@@ -2018,7 +2043,7 @@
+@@ -2018,21 +2044,28 @@
                                                                        __builtin_bit_cast(gepa_bf16x2, kp[j]), partial, false);
                          score = simd_sum(partial) * MID_ATTN_SCALE;
                      } else {
@@ -100,28 +106,35 @@
                          #pragma unroll
                          for (int j = 0; j < 4; ++j) partial += qreg[j] * kv_load<KVT, PURE_FP32>(kt[j]);
                          score = simd_sum(partial);
-@@ -2029,10 +2054,16 @@
+                     }
+ #else
+-                    float partial = 0.0f;
++                    partial = 0.0f;                     // rec-7wr g64: assign the HOISTED partial (shared with the KV8 fold below)
+                     #pragma unroll
                      for (int j = 0; j < 4; ++j) partial += qreg[j] * kv_load<KVT, PURE_FP32>(kt[j]);
-                     float score = simd_sum(partial);
- #endif
+-                    float score = simd_sum(partial);
+-#endif
 -                    float add_vs = 1.0f;
 -                    if constexpr (KV8) {
 -                        score *= l_sc[(size_t)kvh * l_cap + t_slot];
 -                        add_vs = l_sc[(size_t)(MID_NKV + kvh) * l_cap + t_slot];
-+                    float add_vs;
-+                    if constexpr (KV8) {                        // rec-7wr int8 tier (g64): per-half K scales, per-lane V scale
++                    if constexpr (KV8) {                // rec-7wr g64: per-half K scale folded PER-LANE, BEFORE the cross-lane reduction
 +                        static_assert(!GEPA_ATTN_DOT2_SHORT, "g64 int8 KV requires the scalar K-dot path (DOT2 is bf16-only)");
-+                        const float s0 = l_sc[((size_t)kvh * l_cap + t_slot) * 2];
-+                        const float s1 = l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1];
-+                        const float h0 = simd_sum_h16(partial);
-+                        score = s0 * h0 + s1 * (simd_sum(partial) - h0);
-+                        add_vs = l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + (lane * 4 >= 64)];
++                        partial *= (lane * 4 >= 64) ? l_sc[((size_t)kvh * l_cap + t_slot) * 2 + 1]
++                                                    : l_sc[((size_t)kvh * l_cap + t_slot) * 2];
++                    }
++                    score = simd_sum(partial);
++#endif
++                    float add_vs;
++                    if constexpr (KV8) {                // rec-7wr g64: per-lane V scale (this lane's dims live in one g64 half)
++                        add_vs = (lane * 4 >= 64) ? l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2 + 1]
++                                                  : l_sc[((size_t)(MID_NKV + kvh) * l_cap + t_slot) * 2];
 +                    } else {
 +                        add_vs = 1.0f;
                      }
                      float next = fmaxf(hi, score);
                      float low = expf(-fabsf(score - hi));
-@@ -2872,7 +2903,7 @@
+@@ -2872,7 +2905,7 @@
          if (!s->d_kv_full_i8) {
              const size_t kvs = (size_t)MID_N_SLIDING * 2 * MID_NKV * MID_WIN, kvf = (size_t)MID_N_FULL * 2 * MID_NKV * (size_t)s->max_total;
              if (hipMalloc(&s->d_kv_sliding_i8, kvs * MID_HDIM) != hipSuccess || hipMalloc(&s->d_kv_full_i8, kvf * MID_HDIM) != hipSuccess ||
