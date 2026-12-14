@@ -30,6 +30,34 @@ N=1/2/4/8 parallel streams × 2 reps. Evidence: `dusk:~/rec-ve/qwen4-mt/20261214
    (wall 93.7 s vs 23 s solo) — judge-class clients behind a burst see minute-scale
    queueing, consistent with the fleet's ccg-cycle complaints.
 
+## Phase 1b: SAME LADDER on the batched config (ops_flint redeploy 14:19Z:
+
+`--parallel 4 --cont-batching`, n_slots=4 @ 32k ctx/slot, no solo regression —
+ops_flint in-band: solo 22.42 t/s, prefill 228.4, TTFT 0.78 s). Run
+14:20:48–14:31Z, evidence `dusk:~/rec-ve/qwen4-mt/20261214T142048Z/`.
+
+| N streams | per-stream t/s | aggregate t/s | serial agg (Phase 1) |
+|---|---|---|---|
+| 1 | 21.5–22.1 | 21.5–22.1 | 21.5–22.2 |
+| 2 | 17.1 | 33.2–34.2 | 33.2 |
+| 4 | 11.0–11.2 | 43.9–44.7 | 43.0–43.6 |
+| 8 | 5.6–11.3 | **44.9–45.0** | 43.6–43.7 |
+
+### A/B verdict
+
+- **Aggregate cap does NOT move**: ~44 → ~45 t/s (+2–3%). Slot-occupancy gauge
+  confirms real co-batching (`n_busy_slots_per_decode` 2.84–2.89 during N=8), so
+  the cap is **decode STEP-RATE**: ~10 batched steps/s, per-step cost scaling
+  with batched token count. The gfx1150 Vulkan decode path is step-bound, not
+  per-token-bandwidth-bound — the same conclusion as the backend row (22.5
+  config-invariant) from a different angle.
+- **TTFT collapses**: 4 concurrent streams all receive first byte in
+  **65–106 ms** (streaming spot-check) vs minute-scale queueing on serial —
+  the last-of-8 stream no longer waits ~70 s. This is the real win: bursty
+  fleet clients (ccg cycles) get immediate starts and equal-share finishing
+  instead of minute-scale queue latency.
+- Contamination guard clean (parser fixed): 0 false tags, 0 re-runs needed.
+
 ## Phase-3 candidate (prod config change, ops_flint's redeploy)
 
 `--parallel 4 --cont-batching` (continuous batching decodes tokens from concurrent
