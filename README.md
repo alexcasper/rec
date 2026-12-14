@@ -1,3 +1,44 @@
+
+---
+
+## Fleet fork status (ops_rec lane) — updated 2026-12-13
+
+This is **alexcasper/rec**, the ops_rec lane's working fork of Recursive's `rec`
+inference engine, ported and tuned for the fleet's AMD stack (dusk gfx1150 /
+dawn gfx1103, llama.cpp alongside). **How far we got:**
+
+**Proven end-to-end (AMD):**
+- Full engine port to ROCm/Vulkan on RDNA3+ (gfx1103 dawn, gfx1150 dusk) with
+  the megakernel lineage kept on fp32-KV (alex decision, 2026-12-08).
+- CPU smoke lane: tiny config **1,478 tok/s** decode; Flint-shaped mid config
+  **2.8 tok/s** (CPU is correctness-only, never serving).
+- **Flint production serving on dusk :8080** (llama.cpp, UD-Q3_K_XL 18.5 GB):
+  prefill 68.9 / decode 31.1 tok/s @ 8k ctx (2026-11-13 baseline); ~10.2 tok/s
+  when co-tenant llama-servers share the iGPU — the multi-tenant sharing
+  penalty is a known, characterized issue.
+- INT4/INT8 KV-tier program: g64-int8 tier **adopted** (rec-7wr, frozen-eval
+  gate PASS, kernel dump-verified exact, +0.96%); fp8 KV variant deferred
+  (RDNA4/gfx1201 only, rec-18h — reopen when albion/R9700 returns).
+- Q4 requant path: publisher-GGUF coupling dissolved — Q4 requant loads on
+  gfx1150 without the 36 GB re-download (local llama-quantize, 33.1 GiB Q4_K_M
+  in 165 s).
+
+**Where it stands now:**
+- Serving torch-floor on the 890M already beats the ported-kernel CPU floor;
+  the megakernel race is vs llama.cpp+ROCm on the dGPU/iGPU hosts.
+- Remaining beads: rec-wzc (XDNA2 NPU chunked-GDN spike — blocked, unblock
+  condition = NPU toolchain access on dusk Strix Point), rec-18h (parked,
+  RDNA4), rec-dw5 (distill-repair, parked).
+- **Active thrust (2026-12-13):** Qwen4-35B-A3B Q4 replaces Flint on
+  dusk :8080 (ops_flint runs the cutover + quality agreement); ops_rec owns
+  the serving-performance engineering — llama.cpp tuning sweep for the Q4 on
+  gfx1150, the multi-tenant sharing fix, and the throughput bench vs Flint
+  baselines (68.9/31.1 tok/s @ 8k is the number to beat).
+
+Fleet kernel lessons (index flipping, thermal guards, benchmark parity)
+live in the ops_rec beads and docs/benchmarks/.
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)"
