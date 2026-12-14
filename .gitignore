@@ -9,3 +9,5 @@ cli/clients/pi/node_modules/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+# hygiene pass 2026-12-14 (runtime/state artifacts, non-deleting)
+docs/benchmarks/rec-fk1-trackA/
