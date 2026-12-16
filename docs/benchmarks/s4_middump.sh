@@ -5,7 +5,9 @@
 # against the CPU emulation of the same positions to pin the wrong index/fold directly.
 set -uo pipefail
 source ~/rec-ve/e2e-env.sh >/dev/null 2>&1; source ~/opt/rocm-env.sh >/dev/null 2>&1; unset HSA_OVERRIDE_GFX_VERSION
-C=/sys/class/drm/card0/device
+# Resolve the AMD drm card index at run time (dusk card index flips between boots; was hardcoded card0)
+C=$(for d in /sys/class/drm/card[0-9]*/device; do [ -r "$d/vendor" ] && [ "$(cat "$d/vendor" 2>/dev/null)" = "0x1002" ] && { echo "$d"; break; }; done)
+[ -n "$C" ] || { echo "FATAL: no AMD drm card found" >&2; exit 2; }
 OUT=~/rec-ve/s4-middump/$(date -u +%Y%m%dT%H%M%SZ); mkdir -p "$OUT"
 log(){ echo "$(date -u +%H:%M:%SZ) $*" | tee -a "$OUT/window.log"; }
 log "preflight: failed_units=$(systemctl --failed --no-legend 2>/dev/null | wc -l) devcoredump=$(ls $C/devcoredump 2>/dev/null | wc -l) gpu_busy=$(cat $C/gpu_busy_percent) vram_free=$(awk -v t=$(cat $C/mem_info_vram_total) -v u=$(cat $C/mem_info_vram_used) 'BEGIN{printf \"%.1fGiB\",(t-u)/2^30}')"

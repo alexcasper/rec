@@ -58,9 +58,37 @@ ops_flint in-band: solo 22.42 t/s, prefill 228.4, TTFT 0.78 s). Run
   instead of minute-scale queue latency.
 - Contamination guard clean (parser fixed): 0 false tags, 0 re-runs needed.
 
-## Phase-3 candidate (prod config change, ops_flint's redeploy)
+## Phase 2: foreign-cotenant ABBA (gated window, :8080 live throughout)
 
-`--parallel 4 --cont-batching` (continuous batching decodes tokens from concurrent
-sequences in one pass): expected aggregate >> 44 t/s at N≥4 (the 2× cap is the
-single-sequence decode path), at the cost of per-stream decode share. A/B on the
-tuned config in a gated window would measure it directly.
+Rails honored: cotenant = ffmpeg VAAPI 1080p60 h264 encode (≪5G UMA), watchdog
+armed (5 s /health + DeviceLost poll — never fired), 20-min cap, config frozen.
+Run 14:36:43–14:39:42Z (first attempt void: same `wait`-on-watchdog bug as the
+MTP probe — fixed with curl-pid waits), evidence
+`dusk:~/rec-ve/qwen4-mt-p2/20261214T143643Z/`.
+
+| row | aggregate t/s | per-stream t/s |
+|---|---|---|
+| A1 solo | 44.31 | 11.10–11.12 |
+| **B cotenant (VAAPI encode)** | **29.22 (−34%)** | 7.31 |
+| A2 solo | 44.87 | 11.22–11.24 |
+
+Solo reproducibility ±0.6%; recovery instant on cotenant exit; /health 200
+throughout; no RADV events.
+
+## Phase-3 partition proposal (evidence-backed)
+
+1. **No hard partition needed for small cotenants.** On UMA the shared resource
+   is memory bandwidth; a ≤5G media-encode class costs a bounded −34% decode
+   (44→29 t/s aggregate at N=4) with instant recovery. The historical ~10 t/s
+   catastrophe was the serial config amplifying contention into queue latency —
+   the batched config keeps every stream flowing through the penalty.
+2. **Keep `--parallel 4 --cont-batching`**: it converts cotenant contention from
+   queue-latency (minutes) into throughput-share (−34%), the correct failure
+   mode for a multi-client fleet endpoint.
+3. **Class convention over kernel knobs**: large GPU cotenants (a second
+   inference server) stay forbidden (RADV DeviceLost history). Media/batch GPU
+   jobs on dusk are acceptable alongside the endpoint at ≤5G; if a heavier class
+   is ever needed, propose a fresh gate with its own ABBA row.
+4. **SLO guidance**: judge legs get ≥7.3 t/s/stream worst-case at N=4 under a
+   media cotenant (vs 11.2 solo) — schedule ccg bursts to avoid known heavy
+   GPU jobs rather than engineering priorities; measured contention is bounded.
