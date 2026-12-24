@@ -1384,8 +1384,11 @@ __device__ inline void mid_generate_impl(
     const int gthreads = workers * 256;
     const int total = prompt_len + n_out;
     constexpr bool KV8 = sizeof(KVT) == 1;
-    static_assert(!KV8 || (PURE_FP32 && !GEPA_ATTN_GQA && !GEPA_ATTN_LDS && !GEPA_ATTN_LOP_PF),
-                  "int8 KV: fp32 compute only; GQA / LDS / LOP_PF read paths not implemented");
+    // rec-7wr iter (12-04): GQA depth path now implements the KV8 per-row scale folds (same order as the
+    // SPLIT fallback: score *= ks8 after simd_sum, vs8 folded into the V weights), so GQA is allowed on the
+    // int8-KV tier. LDS and LOP_PF still lack the scale folds and stay banned.
+    static_assert(!KV8 || (PURE_FP32 && !GEPA_ATTN_LDS && !GEPA_ATTN_LOP_PF),
+                  "int8 KV: fp32 compute only; LDS / LOP_PF read paths not implemented");
     // rec-ywy RECIPE PIN: build the int8-KV tier with -DGEPA_SHRINK=0. With SHRINK=1 the int8 instantiation is
     // nondeterministic at mid (5 fresh sessions -> 5 md5s; the rec-11b tail fence does not cure it: 4 -> 4); SHRINK=0
     // gives 4/4 identical. Same class as rec-3cr; the other instantiations in the same .so stay deterministic.
@@ -1551,6 +1554,11 @@ __device__ inline void mid_generate_impl(
                         const size_t t_slot = is_sliding ? (size_t)(t % MID_WIN) : (size_t)t;
                         const KVT* kt = kc + t_slot * MID_HDIM + lane * 4;
                         const KVT* vt = vc + t_slot * MID_HDIM + lane * 4;
+                        float ks8 = 1.0f, vs8 = 1.0f;               // rec-ywy v1.1: per-position row scales (KV8 only)
+                        if constexpr (KV8) {                        // rec-7wr iter: same fold order as the SPLIT fallback
+                            ks8 = l_sc[(size_t)kvh * l_cap + t_slot];
+                            vs8 = l_sc[(size_t)(MID_NKV + kvh) * l_cap + t_slot];
+                        }
                         float kf[4], vf[4];
                         #pragma unroll
                         for (int j = 0; j < 4; ++j) { kf[j] = kv_load<KVT, PURE_FP32>(kt[j]); vf[j] = kv_load<KVT, PURE_FP32>(vt[j]); }
@@ -1561,18 +1569,20 @@ __device__ inline void mid_generate_impl(
                             #pragma unroll
                             for (int j = 0; j < 4; ++j) partial += qreg[g][j] * kf[j];
                             sc[g] = simd_sum(partial);
+                            if constexpr (KV8) sc[g] *= ks8;        // K row scale after the warp reduction
                         }
                         #pragma unroll
                         for (int g = 0; g < GQ; ++g) {
                             if (sc[g] > hi[g]) {                   // same online update as split-K (no sink)
                                 const float f = expf(hi[g] - sc[g]);
                                 #pragma unroll
-                                for (int j = 0; j < 4; ++j) acc[g][j] = acc[g][j] * f + vf[j];
+                                for (int j = 0; j < 4; ++j) acc[g][j] = acc[g][j] * f + vs8 * vf[j];   // V row scale
                                 z[g] = z[g] * f + 1.0f; hi[g] = sc[g];
                             } else {
                                 const float f = expf(sc[g] - hi[g]);
+                                const float fv = f * vs8;
                                 #pragma unroll
-                                for (int j = 0; j < 4; ++j) acc[g][j] += f * vf[j];
+                                for (int j = 0; j < 4; ++j) acc[g][j] += fv * vf[j];
                                 z[g] += f;
                             }
                         }
