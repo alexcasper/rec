@@ -92,3 +92,22 @@ throughout; no RADV events.
 4. **SLO guidance**: judge legs get ≥7.3 t/s/stream worst-case at N=4 under a
    media cotenant (vs 11.2 solo) — schedule ccg bursts to avoid known heavy
    GPU jobs rather than engineering priorities; measured contention is bounded.
+
+## Addendum (2026-12-18): live long-context observation under IPO pilot load
+
+First external sustained client (CPL IPO corpus pilot, 2 streams, ~16-25k tok
+prompts): live 30s sample showed **41.7 t/s aggregate decode at 2 streams** —
+above the 33-34 N=2 band from the 512-tok ladder above; long-context decode
+behaves better than the short-prompt ladder predicts. Fresh-token prefill probe
+same day: 12,831 tok at **482.5 t/s** wall-clock (batched config, solo request).
+Treat pilot-observed per-stream/aggregate as the ground truth for long-context
+workloads; ladder numbers remain canonical for short judge-class prompts.
+
+Interleave nuance (CPL observation, 2026-12-18): per-stream decode under
+cont-batching reads ~10.5 t/s at N=2 (vs 17.1 ladder) because the sibling
+stream's 25k prefill executes as ubatch-2048 slices in the same batched steps
+as this stream's decode tokens — wall-clock per-stream collapses by the
+sibling's prefill duty cycle while aggregate throughput is preserved. For
+prefill-heavy clients, quote per-stream as "effective incl. interleave" and
+use integrated aggregate totals for capacity claims; ladder per-stream numbers
+are decode-phase-only.
